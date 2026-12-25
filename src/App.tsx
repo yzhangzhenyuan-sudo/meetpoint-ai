@@ -73,7 +73,10 @@ function classifyPois(rawPois: RawPoi[]): Poi[] {
     else if (/银行|药店|便利店|超市|美容|健身|生活服务/.test(text)) label = '生活服务'
     counts.set(label, (counts.get(label) || 0) + 1)
   })
-  return Array.from(counts, ([label, count]) => ({ label, count, color: categoryColors[label] || categoryColors.其他配套 })).filter(item => item.label !== '其他配套' || item.count > 0).sort((a, b) => (b.label === '其他配套' ? -1 : 0) - (a.label === '其他配套' ? -1 : 0)).slice(0, 4)
+  const categories = Array.from(counts, ([label, count]) => ({ label, count, color: categoryColors[label] || categoryColors.其他配套 }))
+  const core = categories.filter(item => item.label !== '其他配套').sort((a, b) => b.count - a.count).slice(0, 4)
+  const other = categories.find(item => item.label === '其他配套')
+  return [...core, ...(core.length < 4 && other ? [other] : [])].slice(0, 4)
 }
 
 function filterNoise(poi: any): boolean {
@@ -81,11 +84,62 @@ function filterNoise(poi: any): boolean {
   return !/停车场|出入口|公共厕所|洗手间|ATM|门牌|加油站|充电站|公交站|地铁站/.test(text)
 }
 
+function normalizePoiName(value: string): string {
+  return value.toLocaleLowerCase().replace(/[\s·•,，。/\\()（）\[\]【】{}《》:：'’`“”\"-]/g, '')
+}
+
+function poiNameMatches(candidate: string, realName: string): boolean {
+  const candidateName = normalizePoiName(candidate)
+  const rawName = normalizePoiName(realName)
+  if (!candidateName || !rawName) return false
+  if (candidateName.includes(rawName) || rawName.includes(candidateName)) return true
+  const shorter = candidateName.length <= rawName.length ? candidateName : rawName
+  const longer = candidateName.length <= rawName.length ? rawName : candidateName
+  if (shorter.length < 4) return false
+  const shared = new Set([...shorter].filter(character => longer.includes(character))).size
+  return shared >= Math.max(3, Math.ceil(shorter.length * 0.6))
+}
+
+function sortFootprintsChronologically(a: Footprint, b: Footprint): number {
+  return a.time.localeCompare(b.time) || a.id.localeCompare(b.id)
+}
+
+function normalizeModelMicroSpots(value: unknown, rawPois: RawPoi[], fallback: MicroSpot[], product: Product): MicroSpot[] {
+  const candidates = Array.isArray(value) ? value : []
+  const accepted: MicroSpot[] = []
+  candidates.forEach(candidate => {
+    const item = typeof candidate === 'string' ? { name: candidate } : (candidate as Record<string, unknown> | null)
+    if (!item) return
+    const candidateName = typeof item.name === 'string' ? item.name.trim() : ''
+    const rawPoi = rawPois.find(poi => candidateName && poiNameMatches(candidateName, poi.name))
+    if (rawPois.length && !rawPoi) return
+    const name = candidateName || rawPoi?.name || ''
+    if (!name) return
+    const distance = Number(item.distance ?? rawPoi?.distance)
+    const lng = Number(item.lng ?? rawPoi?.lng)
+    const lat = Number(item.lat ?? rawPoi?.lat)
+    accepted.push({
+      name,
+      distance: Number.isFinite(distance) ? distance : undefined,
+      reason: typeof item.reason === 'string' && item.reason.trim() ? item.reason : `${name} 的人流和停留节奏适合先交流再体验，现场更容易遇到${product.audience}。`,
+      action: typeof item.action === 'string' && item.action.trim() ? item.action : `先询问一个与“${product.pain}”有关的问题，再现场演示“${product.hook}”。`,
+      lng: Number.isFinite(lng) ? lng : undefined,
+      lat: Number.isFinite(lat) ? lat : undefined,
+    })
+  })
+  const seen = new Set<string>()
+  return [...accepted, ...fallback].filter(item => {
+    const key = normalizePoiName(item.name)
+    if (!key || seen.has(key)) return false
+    seen.add(key)
+    return true
+  }).slice(0, 3)
+}
+
 function buildFallbackBattleCard(spot: Spot, product: Product, radius = 500): Pick<Spot, 'people' | 'score' | 'tier' | 'peak' | 'micro' | 'opening' | 'risk'> {
   const normalizeCategory = (label: string) => label === '写字楼' ? '写字楼/产业园' : label === '咖啡' ? '咖啡/茶饮' : label === '高校' ? '高校/科研' : label === '社区' ? '社区/住宅' : label
   const categoryCounts = Object.fromEntries(spot.poIs.map(item => [normalizeCategory(item.label), item.count]))
   const rawPois = (spot.rawPois || []).filter(item => item.name)
-  const names = rawPois.map(item => item.name)
   const baseMicro = rawPois.slice(0, 3)
   const typeHint = categoryCounts['高校/科研'] ? '学生创业者、科研团队与社团负责人' : categoryCounts['社区/住宅'] ? '小微企业主、店主与社区服务者' : categoryCounts['写字楼/产业园'] ? '企业负责人、销售运营团队与技术决策者' : '园区创业者、周边服务商与主动探索新工具的人群'
   const productBoost = product.audience.includes('学生') && categoryCounts['高校/科研'] ? 14 : product.audience.includes('销售') && categoryCounts['写字楼/产业园'] ? 14 : product.audience.includes('内容') && categoryCounts['咖啡/茶饮'] ? 10 : 5
@@ -130,6 +184,8 @@ function App() {
   const [probeRadius, setProbeRadius] = useState(500)
   const [copied, setCopied] = useState<CopyTarget>(null)
   const [cardSource, setCardSource] = useState<CardSource>(api.amapKey ? 'amap-local' : 'demo-local')
+  const [amapReady, setAmapReady] = useState(false)
+  const [amapFailed, setAmapFailed] = useState(false)
   const [notice, setNotice] = useState('')
   const [expandedMicro, setExpandedMicro] = useState<number | null>(0)
 
@@ -151,12 +207,14 @@ function App() {
   const copyTimerRef = useRef<number | null>(null)
   const productInitializedRef = useRef(false)
 
-  const isRealMap = Boolean(api.amapKey)
+  const isRealMap = Boolean(api.amapKey) && amapReady && !amapFailed
   const totalReach = footprints.reduce((sum, item) => sum + item.reach, 0)
   const totalLeads = footprints.reduce((sum, item) => sum + item.leads, 0)
   const conversion = totalReach ? Math.round(totalLeads / totalReach * 100) : 0
   const filteredSpots = useMemo(() => spots.filter(spot => `${spot.name}${spot.city}${spot.type}`.toLowerCase().includes(search.toLowerCase())), [search])
   const mapLayerLabel = mapLayerMode === 'standard' ? '标准' : mapLayerMode === 'satellite' ? '卫星' : '路况'
+  const mapStatusText = isRealMap ? '高德地图已连接' : api.amapKey && !amapFailed ? '高德地图加载中' : '沉浸式演示模式'
+  const orderedFootprints = useMemo(() => [...footprints].sort(sortFootprintsChronologically), [footprints])
 
   useEffect(() => { productRef.current = product }, [product])
   useEffect(() => {
@@ -196,15 +254,17 @@ function App() {
     amapLayerRef.current = null
   }
 
-  function renderAmapSelection(spot: Spot) {
+  function renderAmapSelection(spot: Spot, radius = probeRadiusRef.current) {
     const map = amapMapRef.current
     const AMap = window.AMap
     if (!map || !AMap || !Number.isFinite(spot.lng) || !Number.isFinite(spot.lat)) return
+    probeRadiusRef.current = radius
+    setProbeRadius(current => current === radius ? current : radius)
     if (amapMarkerRef.current) map.remove(amapMarkerRef.current)
     if (amapCircleRef.current) map.remove(amapCircleRef.current)
     const position = [spot.lng, spot.lat]
     amapMarkerRef.current = new AMap.Marker({ map, position, title: spot.name, label: { content: spot.name, direction: 'top' } })
-    amapCircleRef.current = new AMap.Circle({ map, center: position, radius: probeRadiusRef.current, strokeColor: '#4f46e5', strokeWeight: 2, strokeOpacity: 0.7, fillColor: '#6366f1', fillOpacity: 0.12 })
+    amapCircleRef.current = new AMap.Circle({ map, center: position, radius, strokeColor: '#4f46e5', strokeWeight: 2, strokeOpacity: 0.7, fillColor: '#6366f1', fillOpacity: 0.12 })
     if (!showProbeCircleRef.current) amapCircleRef.current.hide()
     map.setZoomAndCenter(15, position, true)
   }
@@ -226,7 +286,7 @@ function App() {
     footprintMarkersRef.current = []
     footprintPolylineRef.current = null
     if (!footprintModeRef.current) return
-    const points = [...footprintsRef.current].filter(item => Number.isFinite(item.lng) && Number.isFinite(item.lat)).sort((a, b) => a.time.localeCompare(b.time))
+    const points = [...footprintsRef.current].filter(item => Number.isFinite(item.lng) && Number.isFinite(item.lat)).sort(sortFootprintsChronologically)
     const path: number[][] = []
     points.forEach((item, index) => {
       const rate = item.reach ? item.leads / item.reach : 0
@@ -256,38 +316,45 @@ function App() {
   async function generateBattleCard(spot: Spot, radius = probeRadiusRef.current) {
     const currentProduct = productRef.current
     const fallback = buildFallbackBattleCard(spot, currentProduct, radius)
+    const realSpatialSource = isRealMap || Boolean(amapMapRef.current)
+    setProbeRadius(radius)
+    probeRadiusRef.current = radius
     setSelected({ ...spot, ...fallback })
     setActiveTab('strike')
     setExpandedMicro(0)
     setShowRadar(true)
     setLoadingCard(true)
-    renderAmapSelection(spot)
+    setCardSource(realSpatialSource ? 'amap-local' : 'demo-local')
+    renderAmapSelection(spot, radius)
     const currentApi = apiRef.current
     if (currentApi.apiKey) {
       try {
         const response = await fetch(`${currentApi.baseURL.replace(/\/$/, '')}/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentApi.apiKey}` }, body: JSON.stringify({ model: currentApi.model, temperature: 0.35, messages: [{ role: 'system', content: '你是线下 AI 产品地推顾问。返回 JSON。micro 是结构化数组，每项包含 name、distance、reason、action、lng、lat。name 必须优先使用 rawPois 中的真实名称，允许保留括号、楼层或补充说明，只要与 rawPois.name 模糊匹配。' }, { role: 'user', content: JSON.stringify({ product: currentProduct, location: { name: spot.name, city: spot.city, district: spot.district, type: spot.type }, poIs: spot.poIs, rawPois: spot.rawPois || [] }) }] }) })
-        if (!response.ok) { showNotice(`大模型请求失败（HTTP ${response.status}），已自动回退到本地点位引擎。`) }
-        if (response.ok) {
+        if (!response.ok) {
+          showNotice(`大模型请求失败（HTTP ${response.status}），已自动回退到本地点位引擎。`)
+        } else {
           const payload = await response.json()
           const content = payload?.choices?.[0]?.message?.content
-          if (content) {
+          if (!content) {
+            showNotice('大模型返回为空，已自动回退到本地点位引擎。')
+          } else {
             const parsed = JSON.parse(String(content).replace(/^```(?:json)?\s*|\s*```$/g, ''))
-            const rawNames = (spot.rawPois || []).map(item => item.name)
-            const modelMicro = Array.isArray(parsed.micro) ? parsed.micro.map((item: any) => typeof item === 'string' ? { name: item, reason: '模型根据真实 POI 判断的自然突入点。', action: `现场用“${currentProduct.hook}”完成 30 秒演示。` } : item).filter((item: MicroSpot) => rawNames.length === 0 || rawNames.some(name => item.name.includes(name) || name.includes(item.name))).slice(0, 3) : []
+            const modelMicro = normalizeModelMicroSpots(parsed.micro, spot.rawPois || [], fallback.micro, currentProduct)
             const card = { ...fallback, people: parsed.people || fallback.people, score: Number(parsed.score) || fallback.score, tier: parsed.tier || fallback.tier, peak: parsed.peak || fallback.peak, micro: modelMicro.length === 3 ? modelMicro : fallback.micro, opening: parsed.opening || fallback.opening, risk: parsed.risk || fallback.risk }
             setSelected(current => current.id === spot.id ? { ...spot, ...card } : current)
-            setCardSource(isRealMap ? 'amap-ai' : 'demo-ai')
+            setCardSource(realSpatialSource ? 'amap-ai' : 'demo-ai')
           }
         }
-      } catch { showNotice('大模型返回内容无法解析，已自动回退到本地点位引擎。') }
+      } catch {
+        showNotice('大模型返回内容无法解析，已自动回退到本地点位引擎。')
+      }
     } else {
-      setCardSource(isRealMap ? 'amap-local' : 'demo-local')
+      setCardSource(realSpatialSource ? 'amap-local' : 'demo-local')
       await new Promise(resolve => window.setTimeout(resolve, 650))
     }
     setShowRadar(false)
     setLoadingCard(false)
   }
-
   function resolveRealPoint(rawPosition: any, seed?: { name?: string; type?: string; address?: string }) {
     const AMap = window.AMap
     const coords = readLngLat(rawPosition)
@@ -324,24 +391,44 @@ function App() {
 
   useEffect(() => {
     const scriptId = 'amap-js-sdk'
+    setAmapReady(false)
+    setAmapFailed(false)
     document.getElementById(scriptId)?.remove()
+    clearAmapOverlays()
     amapMapRef.current?.destroy()
     amapMapRef.current = null
-    clearAmapOverlays()
-    if (!api.amapKey || !mapRef.current) return
+    if (!api.amapKey || !mapRef.current) {
+      setCardSource('demo-local')
+      return
+    }
     window._AMapSecurityConfig = { securityJsCode: api.securityJsCode }
     let cancelled = false
     const script = document.createElement('script')
     script.id = scriptId
     script.src = `https://webapi.amap.com/maps?v=2.0&key=${api.amapKey}`
     script.async = true
-    script.onerror = () => { if (!cancelled) showNotice('高德地图脚本加载失败，请检查 Web 端 Key 或域名白名单，当前仍可使用演示模式。') }
+    script.onerror = () => {
+      if (cancelled) return
+      setAmapFailed(true)
+      setAmapReady(false)
+      setCardSource('demo-local')
+      showNotice('高德地图脚本加载失败（Key 或域名白名单无效），已自动回退到演示模式。')
+    }
     script.onload = () => {
       if (cancelled || !window.AMap || !mapRef.current) return
-      const map = new window.AMap.Map(mapRef.current, { zoom: 12, center: [selectedRef.current.lng, selectedRef.current.lat], viewMode: '2D' })
-      amapMapRef.current = map
-      map.on('click', (event: any) => resolveRealPoint(event.lnglat))
-      window.setTimeout(() => { renderAmapSelection(selectedRef.current); renderAmapFootprints(); applyAmapLayer() }, 0)
+      try {
+        const map = new window.AMap.Map(mapRef.current, { zoom: 12, center: [selectedRef.current.lng, selectedRef.current.lat], viewMode: '2D' })
+        amapMapRef.current = map
+        setAmapReady(true)
+        setCardSource('amap-local')
+        map.on('click', (event: any) => resolveRealPoint(event.lnglat))
+        window.setTimeout(() => { renderAmapSelection(selectedRef.current); renderAmapFootprints(); applyAmapLayer() }, 0)
+      } catch {
+        setAmapFailed(true)
+        setAmapReady(false)
+        setCardSource('demo-local')
+        showNotice('高德地图实例初始化失败，已自动回退到演示模式。')
+      }
     }
     document.body.appendChild(script)
     return () => { cancelled = true; script.onload = null; script.onerror = null; script.remove(); clearAmapOverlays(); amapMapRef.current?.destroy(); amapMapRef.current = null }
@@ -420,13 +507,13 @@ function App() {
     <header className="topbar">
       <div className="brand"><div className="brand-mark"><Crosshair size={19} /></div><div><div className="brand-name">meetpoint<span>.ai</span></div><div className="brand-sub">见一面 · AI 线下破冰罗盘</div></div></div>
       <div className="north-star"><Sparkles size={14} /> 线上聊千遍，不如线下见一面</div>
-      <div className="top-actions"><div className="demo-pill"><span className={`status-dot ${isRealMap ? 'green' : ''}`} /> {isRealMap ? '高德地图已连接' : '沉浸式演示模式'}</div><button className="icon-button" onClick={() => setShowApi(true)} title="API 配置"><Settings2 size={18} /></button><button className="avatar">Y</button></div>
+      <div className="top-actions"><div className="demo-pill"><span className={`status-dot ${isRealMap ? 'green' : ''}`} /> {mapStatusText}</div><button className="icon-button" onClick={() => setShowApi(true)} title="API 配置"><Settings2 size={18} /></button><button className="avatar">Y</button></div>
     </header>
     <main className="workspace">
       <section className="map-panel">
         <div className={`map-canvas ${isRealMap ? 'amap-active' : ''}`}>
           <div ref={mapRef} className="amap-mount" />
-          {!isRealMap && <div className="demo-map-layer"><div className="map-grid" />{showMapLabels && <><div className="river river-one" /><div className="river river-two" /><div className="map-label label-hz">杭州市</div><div className="map-label label-sh">上海市</div><div className="map-label label-bj">北京市</div>{spots.map(spot => <button key={spot.id} className={`spot-marker ${selected.id === spot.id ? 'selected' : ''}`} style={{ left: `${spot.x}%`, top: `${spot.y}%` }} onClick={() => selectSpot(spot)}><span className="marker-pulse" /><span className="marker-core"><MapPin size={15} /></span><span className="marker-label">{spot.name}</span></button>)}</>}{footprintMode && footprints.map((item, index) => <div key={item.id} className="footprint-dot" style={{ left: `${item.x}%`, top: `${item.y}%` }}><span>{index + 1}</span></div>)}{footprintMode && footprints.length > 1 && <svg className="footprint-line" viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points={[...footprints].sort((a, b) => a.time.localeCompare(b.time)).map(item => `${item.x},${item.y}`).join(' ')} /></svg>}</div>}
+          {!isRealMap && <div className="demo-map-layer"><div className="map-grid" />{showMapLabels && <><div className="river river-one" /><div className="river river-two" /><div className="map-label label-hz">杭州市</div><div className="map-label label-sh">上海市</div><div className="map-label label-bj">北京市</div>{spots.map(spot => <button key={spot.id} className={`spot-marker ${selected.id === spot.id ? 'selected' : ''}`} style={{ left: `${spot.x}%`, top: `${spot.y}%` }} onClick={() => selectSpot(spot)}><span className="marker-pulse" /><span className="marker-core"><MapPin size={15} /></span><span className="marker-label">{spot.name}</span></button>)}</>}{footprintMode && orderedFootprints.map((item, index) => <div key={item.id} className="footprint-dot" style={{ left: `${item.x}%`, top: `${item.y}%` }}><span>{index + 1}</span></div>)}{footprintMode && orderedFootprints.length > 1 && <svg className="footprint-line" viewBox="0 0 100 100" preserveAspectRatio="none"><polyline points={orderedFootprints.map(item => `${item.x},${item.y}`).join(' ')} /></svg>}</div>}
           {!isRealMap && showRadar && showProbeCircle && <div className="radar-ring" style={{ left: `${selected.x}%`, top: `${selected.y}%` }}><span>{probeRadius}m 探测中</span></div>}
           <div className="map-topbar"><div className="search-wrap"><Search size={16} /><input value={search} onChange={event => { setSearch(event.target.value); setShowSearch(true) }} onKeyDown={event => { if (event.key === 'Enter') searchAmapPlace() }} onFocus={() => setShowSearch(true)} placeholder="搜索城市、商圈或地标" /><kbd>⌘ K</kbd>{showSearch && search && <div className="search-results">{filteredSpots.length ? filteredSpots.map(spot => <button key={spot.id} onClick={() => selectSpot(spot)}><MapPin size={14} /><span><b>{spot.name}</b><small>{spot.city} · {spot.type}</small></span><ArrowUpRight size={14} /></button>) : <div className="empty-search">{isRealMap ? '按 Enter 搜索高德地图地点' : '没有匹配点位，点击地图选择实时位置'}</div>}</div>}</div><button className={`map-control ${footprintMode ? 'active' : ''}`} onClick={() => setFootprintMode(value => !value)}><Navigation size={15} /> 今日足迹</button><button className={`map-control ${showProbeCircle ? 'active' : ''}`} onClick={() => setShowProbeCircle(value => !value)}><Radar size={15} /> {probeRadius}m 圈</button><button className="map-control" onClick={toggleMapLayer}><Layers3 size={15} /> {isRealMap ? mapLayerLabel : showMapLabels ? 'POI' : '网格'}</button></div>
           <div className="map-legend"><span><i className="legend-dot blue" /> 高转化点位</span><span><i className="legend-dot orange" /> 今日足迹</span><span><Radar size={13} /> {probeRadius}m 探测半径</span></div>
@@ -460,8 +547,13 @@ function App() {
 
 function FootprintView({ footprints, totalReach, totalLeads, conversion, review, generatingReview, copied, onReview, onCopy, onLocate, onDelete, onClear }: { footprints: Footprint[]; totalReach: number; totalLeads: number; conversion: number; review: string; generatingReview: boolean; copied: CopyTarget; onReview: () => void; onCopy: () => void; onLocate: (item: Footprint) => void; onDelete: (id: string) => void; onClear: () => void }) {
   const grouped = footprints.reduce<Record<string, Footprint[]>>((acc, item) => { const key = `${item.city} · ${item.district || '未分区'}`; (acc[key] ||= []).push(item); return acc }, {})
+  const groupedEntries = Object.entries(grouped).sort(([, left], [, right]) => {
+    const leftLatest = [...left].sort(sortFootprintsChronologically).slice(-1)[0]?.time || ''
+    const rightLatest = [...right].sort(sortFootprintsChronologically).slice(-1)[0]?.time || ''
+    return rightLatest.localeCompare(leftLatest)
+  })
   const newestFirst = [...footprints].sort((a, b) => b.time.localeCompare(a.time))
-  return <div className="drawer-content footprint-view"><div className="location-head"><div><div className="eyebrow">今日作战数据</div><h1>足迹与复盘</h1><p><Activity size={14} /> 现场反馈正在沉淀</p></div><div className="footprint-actions"><div className="date-chip">今日</div><button className="clear-footprints" onClick={onClear}><Trash2 size={13} /> 清空</button></div></div><div className="metric-grid"><div><span>已访区域</span><b>{Object.keys(grouped).length}</b></div><div><span>打卡点位</span><b>{footprints.length}</b></div><div><span>总触达</span><b>{totalReach}</b></div><div><span>有效线索</span><b>{totalLeads}</b></div><div><span>转化率</span><b className="green-text">{conversion}%</b></div></div><div className="timeline-head"><div className="section-title"><Navigation size={15} /> 今日时间线</div><span>{footprints.length} 次见面</span></div><div className="timeline">{Object.entries(grouped).map(([region, items]) => <div className="timeline-group" key={region}><div className="group-label"><span>{region}</span><i>{items.length} 点</i></div>{newestFirst.filter(item => items.some(groupItem => groupItem.id === item.id)).map(item => <div className="timeline-item" key={item.id} onClick={() => onLocate(item)}><div className="timeline-time">{item.time}</div><div className="timeline-node" /><div className="timeline-copy"><b>{item.spotName}</b><span>{item.reach} 触达 · {item.leads} 有效线索</span><em>{item.feedback}</em><small>{item.note}</small></div><button className="delete-footprint" onClick={event => { event.stopPropagation(); onDelete(item.id) }} title="删除足迹"><Trash2 size={13} /></button><ArrowUpRight size={15} /></div>)}</div>)}</div>{review ? <div className="review-card"><div className="script-head"><div className="section-title"><BarChart3 size={15} /> 今日区域汇总复盘</div><button onClick={onCopy}><Copy size={14} /> {copied === 'review' ? '已复制 ✓' : '复制 Markdown'}</button></div><pre>{review}</pre></div> : <div className="review-empty"><div className="review-icon"><BarChart3 size={20} /></div><b>把今天走过的路，变成明天的策略</b><span>按区域聚合触达、线索与现场原声，生成一份可直接汇报的战报。</span></div>}<button className="review-button" onClick={onReview} disabled={generatingReview}>{generatingReview ? <><RefreshCw size={16} className="spin" /> 正在汇总今日足迹…</> : <><Sparkles size={16} /> 一键生成今日区域汇总复盘</>}</button></div>
+  return <div className="drawer-content footprint-view"><div className="location-head"><div><div className="eyebrow">今日作战数据</div><h1>足迹与复盘</h1><p><Activity size={14} /> 现场反馈正在沉淀</p></div><div className="footprint-actions"><div className="date-chip">今日</div><button className="clear-footprints" onClick={onClear}><Trash2 size={13} /> 清空</button></div></div><div className="metric-grid"><div><span>已访区域</span><b>{Object.keys(grouped).length}</b></div><div><span>打卡点位</span><b>{footprints.length}</b></div><div><span>总触达</span><b>{totalReach}</b></div><div><span>有效线索</span><b>{totalLeads}</b></div><div><span>转化率</span><b className="green-text">{conversion}%</b></div></div><div className="timeline-head"><div className="section-title"><Navigation size={15} /> 今日时间线</div><span>{footprints.length} 次见面</span></div><div className="timeline">{groupedEntries.map(([region, items]) => <div className="timeline-group" key={region}><div className="group-label"><span>{region}</span><i>{items.length} 点</i></div>{newestFirst.filter(item => items.some(groupItem => groupItem.id === item.id)).map(item => <div className="timeline-item" key={item.id} onClick={() => onLocate(item)}><div className="timeline-time">{item.time}</div><div className="timeline-node" /><div className="timeline-copy"><b>{item.spotName}</b><span>{item.reach} 触达 · {item.leads} 有效线索</span><em>{item.feedback}</em><small>{item.note}</small></div><button className="delete-footprint" onClick={event => { event.stopPropagation(); onDelete(item.id) }} title="删除足迹"><Trash2 size={13} /></button><ArrowUpRight size={15} /></div>)}</div>)}</div>{review ? <div className="review-card"><div className="script-head"><div className="section-title"><BarChart3 size={15} /> 今日区域汇总复盘</div><button onClick={onCopy}><Copy size={14} /> {copied === 'review' ? '已复制 ✓' : '复制 Markdown'}</button></div><pre>{review}</pre></div> : <div className="review-empty"><div className="review-icon"><BarChart3 size={20} /></div><b>把今天走过的路，变成明天的策略</b><span>按区域聚合触达、线索与现场原声，生成一份可直接汇报的战报。</span></div>}<button className="review-button" onClick={onReview} disabled={generatingReview}>{generatingReview ? <><RefreshCw size={16} className="spin" /> 正在汇总今日足迹…</> : <><Sparkles size={16} /> 一键生成今日区域汇总复盘</>}</button></div>
 }
 
 function ModalShell({ children, onClose, title, subtitle }: { children: React.ReactNode; onClose: () => void; title: string; subtitle: string }) { return <div className="modal-backdrop"><div className="modal"><div className="modal-head"><div><h2>{title}</h2><p>{subtitle}</p></div><button className="round-button" onClick={onClose}><X size={17} /></button></div>{children}</div></div> }
@@ -470,9 +562,3 @@ function CheckinModal({ spot, onSave, onClose }: { spot: Spot; onSave: (data: { 
 function ProductModal({ product, onSave, onClose }: { product: Product; onSave: (value: Product) => void; onClose: () => void }) { const [draft, setDraft] = useState(product); return <ModalShell title="编辑产品档案" subtitle="让每一次点位推荐都围绕同一个清晰的体验钩子。" onClose={onClose}><label>产品名称<input value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label><label>一句话定位<input value={draft.tagline} onChange={event => setDraft({ ...draft, tagline: event.target.value })} /></label><label>目标客群<input value={draft.audience} onChange={event => setDraft({ ...draft, audience: event.target.value })} /></label><label>核心痛点<textarea value={draft.pain} onChange={event => setDraft({ ...draft, pain: event.target.value })} rows={2} /></label><label>30 秒体验钩子<textarea value={draft.hook} onChange={event => setDraft({ ...draft, hook: event.target.value })} rows={2} /></label><div className="modal-actions"><button className="ghost-button" onClick={onClose}>取消</button><button className="primary-button" onClick={() => onSave(draft)}><Check size={16} /> 保存档案</button></div></ModalShell> }
 
 export default App
-
-
-
-
-
-
